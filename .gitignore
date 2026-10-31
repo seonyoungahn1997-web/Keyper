@@ -1,0 +1,11 @@
+/build/
+/data/
+/dist/
+*.o
+*.obj
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+/models/*.onnx
+/*.lnk

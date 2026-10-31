@@ -1,0 +1,2 @@
+# wsl_run.sh runs under bash in WSL; CRLF line endings would break it.
+*.sh text eol=lf
