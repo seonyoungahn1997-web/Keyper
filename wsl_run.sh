@@ -15,7 +15,7 @@ fi
 
 mkdir -p build
 "$CC" -std=c17 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude -static-libgcc \
-    src/keyper.c src/keyper_store.c src/keyper_ai.c src/raw_input.c src/win_main.c \
+    src/keyper.c src/keyper_store.c src/keyper_ai.c src/raw_input.c src/tray_notify.c src/win_main.c \
     -municode -mwindows -lcomctl32 -lshell32 -ladvapi32 -lgdi32 -luser32 \
     -o build/Keyper.exe
 echo "Built: build/Keyper.exe"

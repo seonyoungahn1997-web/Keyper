@@ -3,7 +3,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "keyper.h"
+#include "keyper_store.h"
 
 static KpSnapshot snap;
 static KpInputEvent events[2];
@@ -89,6 +91,27 @@ int main(void) {
     assert(kp_app_connect(a,"keyboard-0","path:keyboard-0","Test keyboard"));
     send_n(a,0,64,2000);wait_app(a);assert(!snap.completed_windows && snap.devices[0].state==KP_ERROR);
     kp_app_destroy(a);DeleteFileW(o.database_path);
-    puts("Core integration tests passed (devices, pause, exclusion, logs, deletion, missing model).");
+    /* Public settings/count API and automatic pruning all use hours. */
+    { const int hours[]={5,24,72};KpStore *store;KpLog old,recent,found;KpSettings settings;
+      for(size_t j=0;j<3;++j) {
+        int64_t now=(int64_t)time(NULL),cutoff=now-(int64_t)hours[j]*3600;
+        o.database_path=L"build/test-retention.db";DeleteFileW(o.database_path);
+        a=kp_app_create(&o,error,sizeof(error));assert(a);wait_app(a);assert(snap.settings.retention_hours==24);
+        store=kp_store_open(o.database_path,error,sizeof(error));assert(store);
+        memset(&old,0,sizeof(old));old.kind=KP_LOG_NORMAL;old.first_utc=old.last_utc=cutoff-120;
+        strcpy(old.summary,"Expired input summary");assert(kp_store_put_log(store,&old,error,sizeof(error)));
+        recent=old;recent.id=0;recent.first_utc=recent.last_utc=cutoff+120;
+        assert(kp_store_put_log(store,&recent,error,sizeof(error)));
+        assert(kp_app_count_expired(a,hours[j],&before,error,sizeof(error))&&before==1);
+        assert(!kp_app_count_expired(a,7,&before,error,sizeof(error)));
+        settings=snap.settings;settings.retention_hours=7;assert(!kp_app_set_settings(a,&settings));
+        settings.retention_hours=hours[j];assert(kp_app_set_settings(a,&settings));wait_app(a);
+        assert(snap.settings.retention_hours==hours[j]);
+        assert(!kp_store_get_log(store,old.id,&found,error,sizeof(error)));
+        assert(kp_store_get_log(store,recent.id,&found,error,sizeof(error)));
+        kp_store_close(store);kp_app_destroy(a);DeleteFileW(o.database_path);
+      }
+    }
+    puts("Core integration tests passed (devices, pause, exclusion, logs, deletion, missing model, hourly retention).");
     return 0;
 }

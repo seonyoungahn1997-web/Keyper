@@ -36,7 +36,7 @@ typedef struct {
     sqlite3_int64 (__cdecl *last_insert_rowid)(sqlite3 *);
     int (__cdecl *busy_timeout)(sqlite3 *, int);
 } SqlApi;
-struct KpStore { HMODULE dll; SqlApi sql; sqlite3 *db; CRITICAL_SECTION lock; };
+struct KpStore { HMODULE dll; SqlApi sql; sqlite3 *db; CRITICAL_SECTION lock; int schema_version; };
 
 static void err(char *out, size_t cap, const char *fmt, ...) {
     if (out && cap) { va_list args; va_start(args,fmt); vsnprintf(out,cap,fmt,args); va_end(args); out[cap-1]=0; }
@@ -79,13 +79,14 @@ static int bind_int(KpStore *s,sqlite3_stmt *q,int n,int64_t v) {
 }
 void kp_settings_defaults(KpSettings *s) {
     if(!s) return;
-    memset(s,0,sizeof(*s)); s->notifications=1; s->sensitivity=KP_MEDIUM; s->retention_days=30;
+    memset(s,0,sizeof(*s)); s->notifications=1; s->sensitivity=KP_MEDIUM; s->retention_hours=KP_RETENTION_DEFAULT_HOURS;
 }
+static int retained_legacy_hours(int hours) { return hours==168 || hours==720 || hours==2160; }
 static int valid_settings(const KpSettings *s,char *out,size_t cap) {
     size_t i,j;
     if(!s || (s->notifications!=0&&s->notifications!=1) || (s->autostart!=0&&s->autostart!=1) ||
        s->sensitivity<KP_LOW || s->sensitivity>KP_HIGH ||
-       (s->retention_days!=7&&s->retention_days!=30&&s->retention_days!=90) || s->allowed_count>KP_MAX_ALLOWED) {
+       (!kp_retention_supported(s->retention_hours)&&!retained_legacy_hours(s->retention_hours)) || s->allowed_count>KP_MAX_ALLOWED) {
         err(out,cap,"Invalid settings values"); return 0;
     }
     for(i=0;i<s->allowed_count;i++) {
@@ -107,12 +108,17 @@ static int load_settings_locked(KpStore *s,KpSettings *dest,char *out,size_t cap
     KpSettings tmp;
     int64_t v[6]; int rc,ok=0;
     kp_settings_defaults(&tmp);
-    if(!prepare(s,"SELECT id,version,notifications,autostart,sensitivity,retention_days FROM settings",&q,out,cap)) goto end;
+    if(!prepare(s,s->schema_version==1 ?
+        "SELECT id,version,notifications,autostart,sensitivity,retention_days FROM settings" :
+        "SELECT id,version,notifications,autostart,sensitivity,retention_hours FROM settings",&q,out,cap)) goto end;
     if(s->sql.step(q)!=SQL_ROW) goto corrupt;
     for(int i=0;i<6;i++) if(!integer_column(s,q,i,&v[i])) goto corrupt;
-    if(v[0]!=1 || v[1]!=1 || v[2]<0||v[2]>1 || v[3]<0||v[3]>1 || v[4]<KP_LOW||v[4]>KP_HIGH ||
-       (v[5]!=7&&v[5]!=30&&v[5]!=90)) goto corrupt;
-    tmp.notifications=(int)v[2]; tmp.autostart=(int)v[3]; tmp.sensitivity=(KpSensitivity)v[4]; tmp.retention_days=(int)v[5];
+    if(v[0]!=1 || v[1]!=s->schema_version || v[2]<0||v[2]>1 || v[3]<0||v[3]>1 || v[4]<KP_LOW||v[4]>KP_HIGH) goto corrupt;
+    if(s->schema_version==1) {
+        if(v[5]!=7&&v[5]!=30&&v[5]!=90) goto corrupt;
+        v[5]*=24;
+    } else if(v[5]!=5&&v[5]!=24&&v[5]!=72&&v[5]!=168&&v[5]!=720&&v[5]!=2160) goto corrupt;
+    tmp.notifications=(int)v[2]; tmp.autostart=(int)v[3]; tmp.sensitivity=(KpSensitivity)v[4]; tmp.retention_hours=(int)v[5];
     if(s->sql.step(q)!=SQL_DONE) goto corrupt;
     s->sql.finalize(q); q=NULL;
     if(!prepare(s,"SELECT position,stable_id,name,added_utc FROM allowed_devices ORDER BY position",&q,out,cap)) goto end;
@@ -137,14 +143,14 @@ KpStore *kp_store_open(const wchar_t *path,char *out,size_t cap) {
     KpStore *s=NULL; char *utf8=NULL; int n,rc; int64_t version=0,tables=0; sqlite3_stmt *q=NULL;
     const char *schema=
         "CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,notifications INTEGER NOT NULL,"
-        "autostart INTEGER NOT NULL,sensitivity INTEGER NOT NULL,retention_days INTEGER NOT NULL);"
-        "INSERT INTO settings VALUES(1,1,1,0,1,30);"
+        "autostart INTEGER NOT NULL,sensitivity INTEGER NOT NULL,retention_hours INTEGER NOT NULL);"
+        "INSERT INTO settings VALUES(1,2,1,0,1,24);"
         "CREATE TABLE allowed_devices(position INTEGER PRIMARY KEY,stable_id TEXT NOT NULL UNIQUE COLLATE BINARY,name TEXT NOT NULL,added_utc INTEGER NOT NULL);"
         "CREATE TABLE logs(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,device_id TEXT NOT NULL,device_name TEXT NOT NULL,"
         "first_utc INTEGER NOT NULL,last_utc INTEGER NOT NULL,window_id INTEGER NOT NULL,start_us INTEGER NOT NULL,end_us INTEGER NOT NULL,"
         "window_count INTEGER NOT NULL,peak_score REAL NOT NULL,threshold REAL NOT NULL,sensitivity INTEGER NOT NULL,model_version TEXT NOT NULL,"
         "preprocess_version TEXT NOT NULL,summary TEXT NOT NULL,active INTEGER NOT NULL);"
-        "CREATE INDEX logs_recent ON logs(last_utc DESC,id DESC);PRAGMA user_version=1;";
+        "CREATE INDEX logs_recent ON logs(last_utc DESC,id DESC);PRAGMA user_version=2;";
     clear_error(out,cap);
     if(!path || !*path || !(n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path,-1,NULL,0,NULL,NULL))) {
         err(out,cap,"Invalid database path"); return NULL;
@@ -180,7 +186,20 @@ KpStore *kp_store_open(const wchar_t *path,char *out,size_t cap) {
         if(tables) { err(out,cap,"Unrecognized database schema; file was preserved"); goto fail; }
         if(!execute(s,"BEGIN IMMEDIATE",out,cap)) goto fail;
         if(!execute(s,schema,out,cap)||!execute(s,"COMMIT",out,cap)) { execute(s,"ROLLBACK",NULL,0); goto fail; }
-    } else if(version!=1) { err(out,cap,"Unsupported database version %lld; file was preserved",(long long)version); goto fail; }
+        s->schema_version=2;
+    } else if(version==1) {
+        KpSettings legacy;
+        s->schema_version=1;
+        if(!execute(s,"BEGIN IMMEDIATE",out,cap)) goto fail;
+        /* Validate before migration, and retain old durations and all logs.
+           A shorter duration requires confirmation in the settings screen. */
+        if(!load_settings_locked(s,&legacy,out,cap) ||
+           !execute(s,"ALTER TABLE settings ADD COLUMN retention_hours INTEGER NOT NULL DEFAULT 24;"
+               "UPDATE settings SET retention_hours=retention_days*24,version=2;PRAGMA user_version=2;",out,cap) ||
+           !execute(s,"COMMIT",out,cap)) { execute(s,"ROLLBACK",NULL,0); goto fail; }
+        s->schema_version=2;
+    } else if(version==2) s->schema_version=2;
+    else { err(out,cap,"Unsupported database version %lld; file was preserved",(long long)version); goto fail; }
     return s;
 fail:
     if(q && s->sql.finalize) s->sql.finalize(q);
@@ -215,8 +234,11 @@ int kp_store_save_settings(KpStore *s,const KpSettings *settings,char *out,size_
     if(!execute(s,"BEGIN IMMEDIATE",out,cap)) goto end;
     /* A failed load is not permission to replace corrupt allow-list rows. */
     if(!load_settings_locked(s,&existing,out,cap)) goto rollback;
-    if(!prepare(s,"UPDATE settings SET notifications=?,autostart=?,sensitivity=?,retention_days=? WHERE id=1",&q,out,cap)) goto rollback;
-    if(!bind_int(s,q,1,settings->notifications)||!bind_int(s,q,2,settings->autostart)||!bind_int(s,q,3,settings->sensitivity)||!bind_int(s,q,4,settings->retention_days)) goto binding;
+    if(!kp_retention_supported(settings->retention_hours) && settings->retention_hours!=existing.retention_hours) {
+        err(out,cap,"Only 5, 24 or 72 retention hours can be newly selected"); goto rollback;
+    }
+    if(!prepare(s,"UPDATE settings SET notifications=?,autostart=?,sensitivity=?,retention_hours=? WHERE id=1",&q,out,cap)) goto rollback;
+    if(!bind_int(s,q,1,settings->notifications)||!bind_int(s,q,2,settings->autostart)||!bind_int(s,q,3,settings->sensitivity)||!bind_int(s,q,4,settings->retention_hours)) goto binding;
     if(!done(s,q,out,cap)) goto rollback;
     s->sql.finalize(q); q=NULL;
     if(!execute(s,"DELETE FROM allowed_devices",out,cap)) goto rollback;

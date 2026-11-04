@@ -53,8 +53,8 @@ int main(void) {
     swprintf(path,MAX_PATH,L"%ls_저장검증.db",seed);
     s=kp_store_open(path,error,sizeof(error)); CHECK(s);
     CHECK(kp_store_load_settings(s,&settings,error,sizeof(error)));
-    assert(settings.notifications==1&&settings.autostart==0&&settings.sensitivity==KP_MEDIUM&&settings.retention_days==30&&settings.allowed_count==0);
-    settings.notifications=0; settings.autostart=1; settings.retention_days=7; settings.sensitivity=KP_HIGH;
+    assert(settings.notifications==1&&settings.autostart==0&&settings.sensitivity==KP_MEDIUM&&settings.retention_hours==24&&settings.allowed_count==0);
+    settings.notifications=0; settings.autostart=1; settings.retention_hours=5; settings.sensitivity=KP_HIGH;
     settings.allowed_count=2;
     strcpy(settings.allowed[0].stable_id,"exact:device-A"); strcpy(settings.allowed[0].name,"키보드 A"); settings.allowed[0].added_utc=10;
     strcpy(settings.allowed[1].stable_id,"exact:device-a"); strcpy(settings.allowed[1].name,"Keyboard a"); settings.allowed[1].added_utc=20;
@@ -84,7 +84,7 @@ int main(void) {
     CHECK(kp_store_get_log(s,b.id,&result,error,sizeof(error))); /* first old, last recent retained */
 
     before=settings; settings.allowed_count=65; CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error))); settings=before;
-    settings.retention_days=8; CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error))); settings=before;
+    settings.retention_hours=8; CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error))); settings=before;
     strcpy(settings.allowed[1].stable_id,settings.allowed[0].stable_id); CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error))); settings=before;
     memset(settings.allowed[0].name,'x',sizeof(settings.allowed[0].name)); CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error))); settings=before;
     CHECK(kp_store_load_settings(s,&loaded,error,sizeof(error))); assert(memcmp(&loaded,&before,sizeof(loaded))==0);
@@ -118,7 +118,7 @@ int main(void) {
     external_sql(path,"UPDATE settings SET version=99;"); loaded=before;
     CHECK(!kp_store_load_settings(s,&loaded,error,sizeof(error))); assert(memcmp(&loaded,&before,sizeof(loaded))==0);
     CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error)));
-    external_sql(path,"UPDATE settings SET version=1;");
+    external_sql(path,"UPDATE settings SET version=2;");
     CHECK(kp_store_load_settings(s,&loaded,error,sizeof(error))); assert(memcmp(&loaded,&before,sizeof(loaded))==0);
     external_sql(path,"UPDATE allowed_devices SET added_utc=-1 WHERE position=0;");
     CHECK(!kp_store_load_settings(s,&loaded,error,sizeof(error)));
@@ -127,7 +127,7 @@ int main(void) {
     kp_store_close(s);
     external_sql(path,"PRAGMA user_version=99;");
     CHECK(kp_store_open(path,error,sizeof(error))==NULL);
-    external_sql(path,"PRAGMA user_version=1;");
+    external_sql(path,"PRAGMA user_version=2;");
     s=kp_store_open(path,error,sizeof(error)); CHECK(s); CHECK(kp_store_get_log(s,b.id,&result,error,sizeof(error))); kp_store_close(s);
     assert(DeleteFileW(path));
 
@@ -138,6 +138,59 @@ int main(void) {
     file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     assert(file!=INVALID_HANDLE_VALUE); assert(ReadFile(file,data,sizeof(data),&bytes,NULL)); CloseHandle(file);
     assert(bytes==21&&memcmp(data,"preserve damaged file",21)==0); assert(DeleteFileW(path));
+
+    /* Exact 5h/1d/3d UTC boundaries: keep equality, use last occurrence. */
+    { const int hours[]={5,24,72};const int64_t clock=2000000000;
+      for(size_t i=0;i<3;i++) {
+        int64_t cutoff=clock-(int64_t)hours[i]*3600;
+        s=kp_store_open(path,error,sizeof(error));CHECK(s);
+        CHECK(kp_store_load_settings(s,&settings,error,sizeof(error)));
+        assert(settings.retention_hours==24);
+        settings.retention_hours=hours[i];CHECK(kp_store_save_settings(s,&settings,error,sizeof(error)));
+        a=record(KP_LOG_NORMAL,"old",cutoff-100,cutoff-1);CHECK(kp_store_put_log(s,&a,error,sizeof(error)));
+        b=record(KP_LOG_SUSPICIOUS,"equal",cutoff-100,cutoff);CHECK(kp_store_put_log(s,&b,error,sizeof(error)));
+        c=record(KP_LOG_SYSTEM,"new",cutoff+1,cutoff+1);CHECK(kp_store_put_log(s,&c,error,sizeof(error)));
+        CHECK(kp_store_count_before(s,cutoff,&count,error,sizeof(error)));assert(count==1);
+        CHECK(kp_store_prune(s,cutoff,error,sizeof(error)));
+        CHECK(!kp_store_get_log(s,a.id,&result,error,sizeof(error)));
+        CHECK(kp_store_get_log(s,b.id,&result,error,sizeof(error)));
+        CHECK(kp_store_get_log(s,c.id,&result,error,sizeof(error)));
+        kp_store_close(s);s=kp_store_open(path,error,sizeof(error));CHECK(s);
+        CHECK(kp_store_load_settings(s,&loaded,error,sizeof(error)));assert(loaded.retention_hours==hours[i]);
+        kp_store_close(s);assert(DeleteFileW(path));
+      }
+    }
+    /* Upgrade old databases without shortening retention or losing settings,
+       identities, records or record IDs before a user-confirmed change. */
+    { const int old_days[]={7,30,90};char sql[1024];
+      for(size_t i=0;i<3;i++) {
+        s=kp_store_open(path,error,sizeof(error));CHECK(s);
+        a=record(KP_LOG_SUSPICIOUS,"legacy",100,200);CHECK(kp_store_put_log(s,&a,error,sizeof(error)));
+        kp_store_close(s);
+        snprintf(sql,sizeof(sql),"DROP TABLE settings;CREATE TABLE settings(id INTEGER PRIMARY KEY,version INTEGER,notifications INTEGER,autostart INTEGER,sensitivity INTEGER,retention_days INTEGER);"
+            "INSERT INTO settings VALUES(1,1,0,0,2,%d);INSERT INTO allowed_devices VALUES(0,'old-exact-id','Legacy keyboard',123);PRAGMA user_version=1;",old_days[i]);
+        external_sql(path,sql);
+        s=kp_store_open(path,error,sizeof(error));CHECK(s);
+        CHECK(kp_store_load_settings(s,&settings,error,sizeof(error)));
+        assert(settings.retention_hours==old_days[i]*24&&settings.notifications==0&&settings.sensitivity==KP_HIGH);
+        assert(settings.allowed_count==1&&!strcmp(settings.allowed[0].stable_id,"old-exact-id"));
+        CHECK(kp_store_get_log(s,a.id,&result,error,sizeof(error)));assert(result.id==a.id&&result.last_utc==200);
+        settings.notifications=1;CHECK(kp_store_save_settings(s,&settings,error,sizeof(error)));
+        settings.retention_hours=24;CHECK(kp_store_save_settings(s,&settings,error,sizeof(error)));
+        settings.retention_hours=720;CHECK(!kp_store_save_settings(s,&settings,error,sizeof(error)));
+        kp_store_close(s);s=kp_store_open(path,error,sizeof(error));CHECK(s);
+        CHECK(kp_store_load_settings(s,&loaded,error,sizeof(error)));assert(loaded.retention_hours==24&&loaded.allowed_count==1);
+        kp_store_close(s);assert(DeleteFileW(path));
+      }
+    }
+    /* A corrupt legacy snapshot must not be partly migrated or overwritten. */
+    s=kp_store_open(path,error,sizeof(error));CHECK(s);kp_store_close(s);
+    external_sql(path,"DROP TABLE settings;CREATE TABLE settings(id INTEGER PRIMARY KEY,version INTEGER,notifications INTEGER,autostart INTEGER,sensitivity INTEGER,retention_days INTEGER);INSERT INTO settings VALUES(1,1,1,0,1,8);PRAGMA user_version=1;");
+    CHECK(!kp_store_open(path,error,sizeof(error)));
+    external_sql(path,"UPDATE settings SET retention_days=30;"); /* original column still exists after rollback */
+    s=kp_store_open(path,error,sizeof(error));CHECK(s);
+    CHECK(kp_store_load_settings(s,&loaded,error,sizeof(error)));assert(loaded.retention_hours==720);
+    kp_store_close(s);assert(DeleteFileW(path));
     puts("store: persistence, filters, retention, atomic rollback, validation, deletion and threads passed");
     return 0;
 }

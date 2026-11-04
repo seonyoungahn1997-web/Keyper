@@ -11,6 +11,12 @@
 #define KP_MAX_ALLOWED 64
 #define KP_MAX_WINDOW 512
 #define KP_PAGE_SIZE 50
+#define KP_RETENTION_DEFAULT_HOURS 24
+/* Only these values can be newly selected. Old DB values 168/720/2160
+   hours may remain until the user confirms a shorter retention period. */
+static inline int kp_retention_supported(int hours) {
+    return hours==5 || hours==24 || hours==72;
+}
 
 typedef enum { KP_WAITING, KP_NORMAL, KP_SUSPICIOUS, KP_EXCLUDED, KP_STOPPED, KP_ERROR } KpDeviceState;
 typedef enum { KP_PREPARING, KP_ACTIVE, KP_PAUSED, KP_PROTECTION_ERROR } KpProtection;
@@ -38,7 +44,7 @@ typedef struct {
     int notifications;
     int autostart;
     KpSensitivity sensitivity;
-    int retention_days;
+    int retention_hours; /* 5 hours / 24 hours (1 day) / 72 hours (3 days) */
     size_t allowed_count;
     KpAllowed allowed[KP_MAX_ALLOWED];
 } KpSettings;

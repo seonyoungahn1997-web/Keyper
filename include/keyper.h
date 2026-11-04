@@ -27,7 +27,7 @@ int kp_app_remove_allowed(KpApp *app, const char *stable_id);
 int kp_app_delete_logs(KpApp *app);
 int kp_app_query_logs(KpApp *app, const KpLogFilter *filter, KpLogPage *page, char *error, size_t cap);
 int kp_app_get_log(KpApp *app, uint64_t id, KpLog *log, char *error, size_t cap);
-int kp_app_count_expired(KpApp *app, int retention_days, uint64_t *count, char *error, size_t cap);
+int kp_app_count_expired(KpApp *app, int retention_hours, uint64_t *count, char *error, size_t cap);
 int kp_app_pop_alert(KpApp *app, KpAlert *alert);
 /* Testing/integration: waits for current queue and inference to finish. */
 int kp_app_wait_idle(KpApp *app, unsigned timeout_ms);

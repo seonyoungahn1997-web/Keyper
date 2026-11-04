@@ -14,19 +14,18 @@
 #include <string.h>
 #include "keyper.h"
 #include "raw_input.h"
+#include "tray_notify.h"
 
 /* Figma "Keyper — UI" layout, drawn with GDI in 96-DPI design units and
    scaled by a world transform. Hit regions are rebuilt on every paint. */
 #define APP_CLASS L"Keyper.Main.Window.1"
-#define ALERT_CLASS L"Keyper.Alert.Window.2"
+#define WM_TRAYICON (WM_APP + 1)
 #define NONE CLR_INVALID
 #define MAX_HITS 192
 #define SIDEBAR 232
 #define MARGIN 44
 #define DESIGN_W 1280
 #define DESIGN_H 800
-#define ALERT_W 360
-#define ALERT_H 159
 
 #define C_BG RGB(247, 248, 250)
 #define C_WHITE RGB(255, 255, 255)
@@ -55,16 +54,18 @@ typedef struct {
     int page, view_w, view_h, scroll[3], content_h[3];
     Hit hits[MAX_HITS]; int hit_count, hover_action; uint64_t hover_param;
     HFONT f_title, f_card, f_stat, f_count, f_brand, f_body, f_bold, f_small, f_badge, f_dlg_title, f_dlg_body, f_dlg_btn;
-    KpApp *app; KpRawInput *raw;
+    KpApp *app; KpRawInput *raw; KpTray *tray;
+    UINT taskbar_created;
+    ULONGLONG tray_retry_tick;
     KpSnapshot snapshot;
     KpLogPage recent, logs;
     KpLogFilter filter;
-    uint64_t command_serial, last_alert, demo_sequence, demo_timestamp;
-    int no_raw, smoke, ticks, alerts, exit_code, painted;
+    uint64_t command_serial, demo_sequence, demo_timestamp;
+    int no_raw, smoke, tray_smoke, ticks, exit_code, painted;
     char startup_error[KP_TEXT];
+    char tray_error[KP_TEXT];
     wchar_t status[KP_TEXT]; int status_error;
 } Ui;
-typedef struct { Ui *ui; KpAlert alert; int hover; } AlertContext;
 static Ui ui;
 
 /* ---------- text and time ---------- */
@@ -101,6 +102,12 @@ static void count_text(uint64_t value, wchar_t *text, size_t cap) {
     grouped[j] = 0; swprintf(text, cap, L"%ls건", grouped);
 }
 static void set_status(Ui *u, const char *text, int error) { utf8(text, u->status, KP_TEXT); u->status_error = error; }
+static const wchar_t *retention_label(int hours,wchar_t *buffer,size_t cap) {
+    if(hours==5)return L"5시간";
+    if(hours==24)return L"1일";
+    if(hours==72)return L"3일";
+    swprintf(buffer,cap,L"%d일",hours/24);return buffer;
+}
 
 /* ---------- drawing primitives (design units) ---------- */
 static void box(HDC dc, int x, int y, int w, int h, int r, COLORREF fill, COLORREF line) {
@@ -436,11 +443,10 @@ static int paint_settings(Ui *u, HDC dc, int x, int y, int w) {
     cy += 76 + list_h + 23 + 22;
     card(dc, x, cy, w, 82);
     text(dc, u->f_bold, C_TEXT, L"로그 보관 기간", rx, cy + 24, rw - 220, 17, LINE);
-    text(dc, u->f_small, C_SUB, L"설정한 기간이 지난 입력 기록은 자동으로 삭제됩니다", rx, cy + 44, rw - 220, 14, LINE);
+    text(dc, u->f_small, C_SUB, L"5시간·1일·3일 중 선택 · 기본 1일 · 기간이 지난 기록은 자동 삭제", rx, cy + 44, rw - 220, 14, LINE);
     button(u, dc, L"로그 전체 삭제", rx + rw - 76 - 12 - 116, cy + 23, 116, 36, STYLE_DANGER, A_DELETE, 0);
     box(dc, rx + rw - 76, cy + 23, 76, 36, 8, hovered(u, A_RETENTION, 0) ? C_GRAY_LIGHT : C_WHITE, C_BORDER);
-    swprintf(days, 16, L"%d일", settings->retention_days);
-    text(dc, u->f_body, C_TEXT, days, rx + rw - 63, cy + 23, 40, 36, LINE);
+    text(dc, u->f_body, C_TEXT, retention_label(settings->retention_hours,days,16), rx + rw - 67, cy + 23, 44, 36, LINE);
     icon_chevron(dc, rx + rw - 23, cy + 39, C_TEXT);
     hit(u, rx + rw - 76, cy + 23, 76, 36, A_RETENTION, 0);
     return cy + 82;
@@ -850,82 +856,28 @@ static void details(Ui *u, uint64_t id) {
     }
 }
 
-/* ---------- alert toast ---------- */
-enum { ALERT_CLOSE = 1, ALERT_VIEW, ALERT_DISMISS };
-static int alert_hit(int x, int y) {
-    if (x >= 328 && x < 352 && y >= 10 && y < 34) return ALERT_CLOSE;
-    if (y >= 110 && y < 145 && x >= 16 && x < 177) return ALERT_VIEW;
-    if (y >= 110 && y < 145 && x >= 185 && x < 346) return ALERT_DISMISS;
-    return 0;
-}
-static void paint_alert(HWND hwnd, AlertContext *context, HDC target) {
-    Ui *u = context->ui; RECT client; HDC dc; HBITMAP bitmap; HGDIOBJ old;
-    wchar_t name[KP_NAME], when[32], message[512];
-    static const POINT triangle[] = { {10, 0}, {21, 19}, {0, 19}, {10, 0} }, mark[] = { {10, 7}, {10, 12} };
-    GetClientRect(hwnd, &client);
-    dc = CreateCompatibleDC(target); bitmap = CreateCompatibleBitmap(target, client.right, client.bottom); old = SelectObject(dc, bitmap);
-    SetGraphicsMode(dc, GM_ADVANCED); SetBkMode(dc, TRANSPARENT); set_transform(dc, u->scale, 0);
-    box(dc, 0, 0, ALERT_W, ALERT_H, 0, C_WHITE, C_BORDER);
-    box(dc, 16, 14, 16, 16, 4, C_TEAL_LIGHT, NONE); box(dc, 21, 17, 6, 10, 3, C_TEAL, NONE);
-    text(dc, u->f_small, C_SUB, u->snapshot.ai_mode == KP_AI_DEMO ? L"Keyper · DEMO 모의 경고" : L"Keyper", 40, 14, 270, 16, LINE);
-    icon_close(dc, 333, 16, context->hover == ALERT_CLOSE ? C_TEXT : C_SUB);
-    box(dc, 16, 40, 37, 40, 8, C_AMBER_LIGHT, NONE);
-    lines(dc, triangle, 4, 24, 50, C_AMBER, 2); lines(dc, mark, 2, 24, 50, C_AMBER, 2); circle(dc, 34, 66, 1, C_AMBER, C_AMBER, 1);
-    text(dc, u->f_bold, C_TEXT, L"비정상 입력 감지", 65, 40, 281, 17, LINE);
-    utf8(context->alert.device_name, name, KP_NAME); format_time(context->alert.utc, L"%H:%M:%S", when, 32);
-    swprintf(message, 512, L"%ls 장치에서 의심스러운 입력 패턴이 감지되었습니다. (%ls)", name, when);
-    text(dc, u->f_small, C_SUB, message, 65, 60, 281, 38, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
-    box(dc, 16, 110, 161, 35, 8, context->hover == ALERT_VIEW ? C_TEAL_DARK : C_TEAL, NONE);
-    text(dc, u->f_bold, C_WHITE, L"로그 보기", 16, 110, 161, 35, LINE | DT_CENTER);
-    box(dc, 185, 110, 161, 35, 8, context->hover == ALERT_DISMISS ? C_NAV : C_GRAY_LIGHT, NONE);
-    text(dc, u->f_body, C_TEXT, L"무시", 185, 110, 161, 35, LINE | DT_CENTER);
-    ModifyWorldTransform(dc, NULL, MWT_IDENTITY);
-    BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc);
-}
-static LRESULT CALLBACK alert_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
-    AlertContext *context = (AlertContext *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    switch (message) {
-    case WM_NCCREATE: context = ((CREATESTRUCTW *)lp)->lpCreateParams; SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)context); break;
-    case WM_ERASEBKGND: return 1;
-    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps); if (context) paint_alert(hwnd, context, dc); EndPaint(hwnd, &ps); return 0; }
-    case WM_MOUSEMOVE: if (context) {
-        int h = alert_hit((int)((short)LOWORD(lp) / context->ui->scale), (int)((short)HIWORD(lp) / context->ui->scale));
-        if (h != context->hover) { context->hover = h; InvalidateRect(hwnd, NULL, FALSE); }
-        SetCursor(LoadCursorW(NULL, h ? IDC_HAND : IDC_ARROW));
-    } return 0;
-    case WM_LBUTTONUP: if (context) {
-        int h = alert_hit((int)((short)LOWORD(lp) / context->ui->scale), (int)((short)HIWORD(lp) / context->ui->scale));
-        if (h == ALERT_VIEW) { Ui *u = context->ui; uint64_t id = context->alert.log_id; DestroyWindow(hwnd); ShowWindow(u->hwnd, SW_RESTORE); SetForegroundWindow(u->hwnd); show_page(u, 1); details(u, id); }
-        else if (h) DestroyWindow(hwnd);
-    } return 0;
-    case WM_DESTROY: if (context) { context->ui->alerts--; free(context); SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); } return 0;
-    }
-    return DefWindowProcW(hwnd, message, wp, lp);
+/* ---------- Windows system tray notifications ---------- */
+static void tray_ready(Ui *u) {
+    if (!u->tray) u->tray = kp_tray_create(u->hwnd, WM_TRAYICON, NULL, u->tray_error, sizeof(u->tray_error));
+    else if (!kp_tray_is_ready(u->tray)) kp_tray_recreate(u->tray, u->tray_error, sizeof(u->tray_error));
+    u->tray_retry_tick = GetTickCount64();
 }
 static void alerts(Ui *u) {
     KpAlert alert;
+    if (!kp_tray_is_ready(u->tray) && GetTickCount64() - u->tray_retry_tick >= 10000) tray_ready(u);
+    if (u->tray) { kp_tray_sync(u->tray, &u->snapshot); kp_tray_tick(u->tray); }
     while (kp_app_pop_alert(u->app, &alert)) {
-        AlertContext *context; HWND popup; RECT area; int w = (int)(ALERT_W * u->scale), h = (int)(ALERT_H * u->scale), gap = (int)(12 * u->scale);
-        if (u->alerts >= 3 || (alert.log_id && alert.log_id == u->last_alert)) continue;
-        u->last_alert = alert.log_id;
-        context = calloc(1, sizeof(*context)); if (!context) continue; context->ui = u; context->alert = alert;
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-        popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, ALERT_CLASS, L"Keyper · 비정상 입력 감지", WS_POPUP,
-            area.right - w - gap * 2, area.bottom - (h + gap) * (u->alerts + 1) - gap, w, h, u->hwnd, NULL, GetModuleHandleW(NULL), context);
-        if (popup) {
-            SetWindowRgn(popup, CreateRoundRectRgn(0, 0, w + 1, h + 1, (int)(24 * u->scale), (int)(24 * u->scale)), FALSE);
-            u->alerts++; ShowWindow(popup, SW_SHOWNOACTIVATE); FlashWindow(u->hwnd, TRUE);
-        } else free(context);
+        if (!kp_tray_notify(u->tray, &alert, u->snapshot.ai_mode == KP_AI_DEMO, u->tray_error, sizeof(u->tray_error)))
+            set_status(u, u->tray_error, 1);
     }
 }
-
 static void refresh(Ui *u) {
     kp_app_snapshot(u->app, &u->snapshot);
     if (u->snapshot.command_serial != u->command_serial) { u->command_serial = u->snapshot.command_serial; set_status(u, u->snapshot.command_status, 0); refresh_logs(u); }
     if (u->snapshot.error[0]) set_status(u, u->snapshot.error, 1);
     if (u->startup_error[0]) set_status(u, u->startup_error, 1);
     alerts(u);
+    if (u->tray_error[0]) set_status(u, u->tray_error, 1);
     if (!(u->ticks++ % 4)) refresh_logs(u);
     InvalidateRect(u->hwnd, NULL, FALSE);
 }
@@ -938,19 +890,20 @@ static void request_result(Ui *u, int accepted) {
 /* ---------- actions ---------- */
 static void apply_settings(Ui *u, const KpSettings *settings) { request_result(u, kp_app_set_settings(u->app, settings)); }
 static void choose_retention(Ui *u, const Hit *t) {
-    static const int options[] = { 7, 30, 90 };
-    MenuItem items[3] = { { L"7일", NULL, 0 }, { L"30일", NULL, 0 }, { L"90일", NULL, 0 } };
+    static const int options[] = { 5, 24, 72 };
+    MenuItem items[3] = { { L"5시간", NULL, 0 }, { L"1일", NULL, 0 }, { L"3일", NULL, 0 } };
     KpSettings settings; uint64_t count; char error[KP_TEXT]; wchar_t title[64], body[256], stat[32]; int i, choice; Dialog d;
-    for (i = 0; i < 3; ++i) items[i].checked = u->snapshot.settings.retention_days == options[i];
+    for (i = 0; i < 3; ++i) items[i].checked = u->snapshot.settings.retention_hours == options[i];
     choice = popup_menu(u, t, items, 3, NULL, 132);
     if (choice < 1) return;
     kp_app_snapshot(u->app, &u->snapshot); settings = u->snapshot.settings;
-    settings.retention_days = options[choice - 1];
-    if (settings.retention_days == u->snapshot.settings.retention_days) return;
-    if (settings.retention_days < u->snapshot.settings.retention_days) {
-        if (!kp_app_count_expired(u->app, settings.retention_days, &count, error, sizeof(error))) { error_box(u, error); return; }
-        swprintf(title, 64, L"보관 기간을 %d일로 줄일까요?", settings.retention_days);
-        swprintf(body, 256, L"마지막 발생 시각이 %d일 이전인 로그가 지금 삭제됩니다. 삭제된 기록은 복구할 수 없습니다.", settings.retention_days);
+    settings.retention_hours = options[choice - 1];
+    if (settings.retention_hours == u->snapshot.settings.retention_hours) return;
+    if (settings.retention_hours < u->snapshot.settings.retention_hours) {
+        const wchar_t *period=items[choice-1].label;
+        if (!kp_app_count_expired(u->app, settings.retention_hours, &count, error, sizeof(error))) { error_box(u, error); return; }
+        swprintf(title, 64, L"보관 기간을 %ls로 줄일까요?", period);
+        swprintf(body, 256, L"마지막 발생 시각이 현재로부터 %ls보다 오래된 로그가 지금 삭제됩니다. 삭제된 기록은 복구할 수 없습니다.", period);
         count_text(count, stat, 32);
         dialog_confirm(&d, L"Keyper · 로그 보관 기간", ICON_WARNING, title, body, L"취소", L"줄이고 삭제", BUTTON_DANGER);
         d.stat_label = L"삭제 대상 로그"; d.stat_value = stat; d.note = L"처리 시점의 새 기록에 따라 건수가 달라질 수 있습니다.";
@@ -1045,6 +998,11 @@ static HFONT font(int size, int weight) {
 }
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     Ui *u = &ui;
+    if (u->taskbar_created && message == u->taskbar_created) {
+        if (u->tray) kp_tray_recreate(u->tray, u->tray_error, sizeof(u->tray_error));
+        else tray_ready(u);
+        return 0;
+    }
     switch (message) {
     case WM_CREATE: u->hwnd = hwnd; return 0;
     case WM_ERASEBKGND: return 1;
@@ -1074,6 +1032,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
     }
     case WM_INPUT: kp_raw_message(u->raw, message, wp, lp); return DefWindowProcW(hwnd, message, wp, lp);
     case WM_INPUT_DEVICE_CHANGE: kp_raw_message(u->raw, message, wp, lp); return 0;
+    case WM_TRAYICON: {
+        uint64_t log_id = 0;
+        int action = kp_tray_handle(u->tray, wp, lp, &log_id);
+        if (action == KP_TRAY_OPEN_APP || action == KP_TRAY_OPEN_LOG) {
+            ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
+            if (action == KP_TRAY_OPEN_LOG) { show_page(u, 1); details(u, log_id); }
+        }
+        return 0;
+    }
     case WM_TIMER:
         if (wp == 1) refresh(u);
         else if (wp == 3) { KillTimer(hwnd, 3); refresh(u); }
@@ -1082,6 +1049,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
             if (!u->painted || !u->hit_count) u->exit_code = 3;
             if (u->snapshot.ai_mode == KP_AI_DEMO && (u->snapshot.completed_windows == 0 || u->snapshot.received_events < 96)) u->exit_code = 4;
             if (u->snapshot.ai_mode == KP_AI_UNAVAILABLE && u->snapshot.protection == KP_ACTIVE) u->exit_code = 5;
+            if (u->tray_smoke && (!kp_tray_is_ready(u->tray) || u->tray_error[0] || !u->snapshot.suspicious_events)) u->exit_code = 6;
+            {
+                wchar_t period[16];
+                if (wcscmp(retention_label(5, period, 16), L"5시간") ||
+                    wcscmp(retention_label(24, period, 16), L"1일") ||
+                    wcscmp(retention_label(72, period, 16), L"3일")) u->exit_code = 7;
+            }
             DestroyWindow(hwnd);
         }
         return 0;
@@ -1091,7 +1065,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         if (u->smoke || show_dialog(u, hwnd, &d) == IDYES) DestroyWindow(hwnd);
         return 0;
     }
-    case WM_DESTROY: KillTimer(hwnd, 1); KillTimer(hwnd, 2); KillTimer(hwnd, 3); kp_raw_stop(u->raw); u->raw = NULL; PostQuitMessage(0); return 0;
+    case WM_DESTROY: KillTimer(hwnd, 1); KillTimer(hwnd, 2); KillTimer(hwnd, 3); kp_tray_destroy(u->tray); u->tray = NULL; kp_raw_stop(u->raw); u->raw = NULL; PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
@@ -1112,7 +1086,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     ui.f_dlg_title = font(15, FW_BOLD); ui.f_dlg_body = font(13, FW_NORMAL); ui.f_dlg_btn = font(13, FW_SEMIBOLD);
     memset(&cls, 0, sizeof(cls)); cls.cbSize = sizeof(cls); cls.hInstance = instance; cls.lpfnWndProc = window_proc; cls.lpszClassName = APP_CLASS; cls.hCursor = LoadCursorW(NULL, IDC_ARROW); cls.hIcon = LoadIconW(NULL, IDI_SHIELD); RegisterClassExW(&cls);
     cls.style = CS_DROPSHADOW;
-    cls.lpszClassName = ALERT_CLASS; cls.lpfnWndProc = alert_proc; RegisterClassExW(&cls);
     cls.lpszClassName = DIALOG_CLASS; cls.lpfnWndProc = dialog_proc; RegisterClassExW(&cls);
     cls.lpszClassName = MENU_CLASS; cls.lpfnWndProc = menu_proc; RegisterClassExW(&cls);
     arguments = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -1120,6 +1093,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
         if (!wcscmp(arguments[i], L"--demo")) options.mode = KP_AI_DEMO;
         else if (!wcscmp(arguments[i], L"--no-raw")) ui.no_raw = 1;
         else if (!wcscmp(arguments[i], L"--smoke-test")) ui.smoke = 1;
+        else if (!wcscmp(arguments[i], L"--tray-smoke-test")) { ui.smoke = 1; ui.tray_smoke = 1; }
         else if (!wcscmp(arguments[i], L"--onnx") && i + 2 < count) { options.mode = KP_AI_ONNX; options.model_path = arguments[++i]; options.contract_path = arguments[++i]; }
         else {
             static const wchar_t *const usage[] = { L"Keyper.exe", L"일반 실행", L"--demo", L"DEMO 모드 (모의 판정)", L"--onnx", L"AI 모델 연결\nMODEL.onnx CONTRACT.txt",
@@ -1158,11 +1132,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     if (height > area.bottom - area.top) height = area.bottom - area.top;
     hwnd = CreateWindowExW(0, APP_CLASS, L"Keyper", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, width, height, NULL, NULL, instance, NULL);
     if (!hwnd) { result = 1; goto cleanup; }
+    ui.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated"); tray_ready(&ui);
     if (!ui.no_raw) ui.raw = kp_raw_start(hwnd, ui.app, ui.startup_error, sizeof(ui.startup_error));
     else kp_app_set_input_ready(ui.app, options.mode == KP_AI_DEMO);
     if (!ui.raw && !ui.no_raw) kp_app_input_fault(ui.app, ui.startup_error);
     refresh(&ui); ShowWindow(hwnd, show); UpdateWindow(hwnd); SetTimer(hwnd, 1, 500, NULL);
-    if (ui.smoke) { if (options.mode == KP_AI_DEMO) demo_input(&ui, 0); SetTimer(hwnd, 2, 2500, NULL); }
+    if (ui.smoke) {
+        /* A hidden test window receives no WM_PAINT. Exercise the same GDI
+           rendering and hit regions without showing a test window. */
+        if (!ui.painted) { HDC dc = GetDC(hwnd); if (dc) { paint(&ui, dc); ReleaseDC(hwnd, dc); } }
+        if (options.mode == KP_AI_DEMO) demo_input(&ui, ui.tray_smoke);
+        SetTimer(hwnd, 2, 2500, NULL);
+    }
     while (GetMessageW(&message, NULL, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
 cleanup:
     kp_app_destroy(ui.app);

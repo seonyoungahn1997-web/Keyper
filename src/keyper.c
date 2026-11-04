@@ -341,7 +341,7 @@ static int save_settings(KpApp *a,const KpSettings *s) {
 }
 static void prune(KpApp *a) {
     char error[KP_TEXT]="Storage unavailable";
-    int64_t cutoff=utc_now()-(int64_t)a->snapshot.settings.retention_days*86400;
+    int64_t cutoff=utc_now()-(int64_t)a->snapshot.settings.retention_hours*3600;
     int ok; size_t i;
     for(i=0;i<a->retry_count;) {
         if(a->retry[i].last_utc<cutoff) { --a->retry_count;
@@ -611,7 +611,7 @@ int kp_app_set_settings(KpApp *a,const KpSettings *s) {
     Work w={0};int ok;
     if(!a||!s || s->sensitivity<KP_LOW || s->sensitivity>KP_HIGH ||
        (s->notifications!=0 && s->notifications!=1)||(s->autostart!=0 && s->autostart!=1)||
-       (s->retention_days!=7 && s->retention_days!=30 && s->retention_days!=90))return 0;
+       !kp_retention_supported(s->retention_hours))return 0;
     w.kind=W_SETTINGS;w.settings=malloc(sizeof(*s));if(!w.settings)return 0;*w.settings=*s;
     EnterCriticalSection(&a->lock);ok=enqueue(a,&w);LeaveCriticalSection(&a->lock);
     if(!ok)free(w.settings);
@@ -646,9 +646,9 @@ int kp_app_get_log(KpApp *a,uint64_t id,KpLog *l,char *e,size_t c) {
     if(!a||!a->store) {copy_text(e,c,"Log database unavailable");return 0;}
     return kp_store_get_log(a->store,id,l,e,c);
 }
-int kp_app_count_expired(KpApp *a,int days,uint64_t *count,char *e,size_t c) {
-    if(!a||!a->store||days<1) {copy_text(e,c,"Log database unavailable or invalid retention");return 0;}
-    return kp_store_count_before(a->store,utc_now()-(int64_t)days*86400,count,e,c);
+int kp_app_count_expired(KpApp *a,int hours,uint64_t *count,char *e,size_t c) {
+    if(!a||!a->store||!kp_retention_supported(hours)) {copy_text(e,c,"Log database unavailable or invalid retention hours");return 0;}
+    return kp_store_count_before(a->store,utc_now()-(int64_t)hours*3600,count,e,c);
 }
 int kp_app_pop_alert(KpApp *a,KpAlert *alert) {
     int ok=0; if(!a||!alert)return 0;
